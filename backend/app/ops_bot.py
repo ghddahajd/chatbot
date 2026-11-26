@@ -219,6 +219,17 @@ class OpsBot:
                 lines.append(
                     f"    карточка записи: показали {card['shown']} · день {card.get('day', 0)} · начали номер {card.get('phone', 0)} · отправили {card.get('sent', 0)}"
                 )
+            chat_booking = funnel.get("chat_booking") or {}
+            if any(chat_booking.values()):
+                lines.append(
+                    f"    запись в чате (по диалогам): показали кнопку {chat_booking.get('shown', 0)}"
+                    f" · нажали {chat_booking.get('clicked', 0)} · приняли запрос {chat_booking.get('accepted', 0)}"
+                )
+                lines.append(
+                    f"    доставили {chat_booking.get('delivered', 0)} · взяли {chat_booking.get('claimed', 0)}"
+                    f" · ответили {chat_booking.get('answered', 0)} · открыли ответ {chat_booking.get('opened', 0)}"
+                    f" · вернулись {chat_booking.get('returned', 0)} · написали после ответа {chat_booking.get('continued', 0)}"
+                )
             for row in (funnel.get("pages") or [])[:TOP_PAGES]:
                 lines.append(f"    {row['page']} — загрузок {row['loads']}, открытий {row['opens']}, диалогов {row['dialogs']}")
         return "\n".join(lines) if len(lines) > 1 else f"🔻 {self.project} — за 7 дней данных нет"

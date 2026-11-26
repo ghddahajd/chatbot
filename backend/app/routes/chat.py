@@ -31,6 +31,14 @@ async def get_session(session_id: str, request: Request) -> SessionPublicRespons
 @router.post("/session/{session_id}/cancel")
 async def cancel_session(session_id: str, request: Request) -> dict[str, str]:
     session_store = request.app.state.session_store
+    if await session_store.get(session_id) is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    async with session_store.lock_for(session_id):
+        return await _cancel_session(session_id, request)
+
+
+async def _cancel_session(session_id: str, request: Request) -> dict[str, str]:
+    session_store = request.app.state.session_store
     session = await session_store.get(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -45,6 +53,7 @@ async def cancel_session(session_id: str, request: Request) -> dict[str, str]:
         )
         await session_store.set_status(session_id, SessionStatus.CLOSED)
         await session_store.append_message(session_id, MessageRole.SYSTEM, system_text)
+        await session_store.checkpoint_chat_booking(session)
         telegram_bridge = getattr(request.app.state, "telegram_bridge_service", None)
         if telegram_bridge is not None:
             await telegram_bridge.notify_client_left(session_id)

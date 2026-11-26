@@ -2,13 +2,82 @@
 
 from __future__ import annotations
 
+from ..booking_analytics import track_step
 from ..hours import is_currently_open
 from ..knowledge import normalize_text
-from ..models import ChatMessageResponse, PendingAction, PolicyReason, Session, SessionStatus
+from ..logging_setup import redact_phones
+from ..models import ChatMessageResponse, MessageRole, PendingAction, PolicyAction, PolicyReason, Session, SessionStatus
 from ..policy.constants import BOOKING_CONTACT_ALTERNATIVES, BOOKING_DAY_CHOICES, BOOKING_WHEN_TILES
 from ..routes.chat_utils import format_quick_actions
 
 PREFERRED_TIME_KEY = "preferred_time"
+BOOK_IN_CHAT_TEXT = "Подобрать время в чате"
+RETURN_NOTE = "Можете дописать, когда вам удобно прийти. Администратор предложит время здесь — загляните в чат за ответом."
+
+
+def _chat_booking_bridge(request, company_id):
+    state = request.app.state
+    bridge = getattr(state, "telegram_bridge_service", None)
+    if state.session_store.snapshot_file and bridge and bridge.can_queue_chat_booking(company_id) and (
+        state.knowledge_base_resolver.widget_config(company_id).get("quick_booking") == "on"
+    ):
+        return bridge
+    return None
+
+
+def _booking_summary(session, knowledge_base) -> str:
+    draft = session.contact_draft
+    service = knowledge_base.find_service_by_id(draft.get("lead_service_id") or session.last_service_id)
+    details = []
+    if service:
+        details.append(f"Услуга: {service.name}")
+        price = knowledge_base.find_price_by_service_id(service.id)
+        if price and any(price.price_text in msg.text for msg in session.messages[-8:] if msg.role == MessageRole.ASSISTANT):
+            details.append(f"Обсудили стоимость: {price.price_text}")
+    if preference := draft.get(PREFERRED_TIME_KEY):
+        details.append(f"Когда удобно: {preference}")
+    recent = [msg.text[:250] for msg in session.messages[-10:] if msg.role == MessageRole.USER
+              and msg.text != BOOK_IN_CHAT_TEXT]
+    if recent:
+        details.append("Из переписки: " + " · ".join(recent[-2:]))
+    return redact_phones("\n".join(details))[:850] or "Посетитель хочет подобрать время в переписке."
+
+
+async def send_chat_booking(request, session: Session, knowledge_base, booking_day: str) -> ChatMessageResponse:
+    store = request.app.state.session_store
+    bridge = _chat_booking_bridge(request, session.company_id)
+    already_waiting = session.chat_booking is not None and session.status == SessionStatus.WAITING_OPERATOR
+    new_booking = session.status == SessionStatus.AI_ACTIVE and session.pending_action == PendingAction.BOOKING_CONTACT.value
+    if bridge is None or not (already_waiting or new_booking):
+        return ChatMessageResponse(
+            session_id=session.session_id, status=session.status, action=PolicyAction.CLARIFY,
+            answer="Сейчас этот запрос нельзя отправить. Напишите, на какую услугу хотите записаться.",
+            chat_booking=session.chat_booking,
+        )
+    company = knowledge_base.company
+    after_hours = not is_currently_open(company.working_hours_schedule, company.timezone)
+    if new_booking:
+        session = await remember_card_day(store, session, booking_day, company)
+        await store.append_message(session.session_id, MessageRole.USER, BOOK_IN_CHAT_TEXT)
+        await store.set_chat_booking(session.session_id, "queued")
+        await store.checkpoint_chat_booking(session)
+        await track_step(request.app.state.analytics_service, session, "accepted", metadata={"after_hours": after_hours})
+    if session.chat_booking == "queued":
+        await bridge.queue_chat_booking(session, _booking_summary(session, knowledge_base), after_hours=after_hours)
+    if after_hours:
+        first = "Запрос принят. Администратор ответит в рабочее время."
+    elif session.chat_booking == "sent":
+        first = "Запрос передан администратору."
+    else:
+        first = "Запрос сохранён. Передаём его администратору."
+    answer = f"{first} {RETURN_NOTE}"
+    if not any(msg.kind == "chat_booking" for msg in session.messages):
+        await store.append_message(session.session_id, MessageRole.SYSTEM, answer, kind="chat_booking")
+    await store.checkpoint_chat_booking(session)
+    return ChatMessageResponse(
+        session_id=session.session_id, status=session.status, action=PolicyAction.TRANSFER_OPERATOR,
+        answer=answer, chat_booking=session.chat_booking,
+    )
 
 
 def day_preference(day_choice: tuple[str, str], company) -> tuple[str, str]:
@@ -63,3 +132,5 @@ async def attach_form(request, company_id: str, session_id: str, response) -> No
         "open_now": open_now,
         "contacts": [action.model_dump() for action in contacts],
     }
+    if not callback and _chat_booking_bridge(request, company_id):
+        response.booking_form["chat_booking"] = True

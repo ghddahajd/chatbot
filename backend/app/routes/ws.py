@@ -5,6 +5,7 @@ import logging
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from ..booking_analytics import track_continuation
 from ..models import MessageRole, SessionStatus
 from ..services.chat_service import ChatService
 
@@ -40,6 +41,10 @@ async def client_ws(websocket: WebSocket, session_id: str) -> None:
                 current_session = await session_store.append_message(
                     session_id, MessageRole.USER, text
                 )
+                if current_session is not None:
+                    if current_session.chat_booking:
+                        await track_continuation(websocket.app.state.analytics_service, current_session, text)
+                    await session_store.checkpoint_chat_booking(current_session)
                 await manager.send_to_operator(
                     session_id,
                     {"type": "message", "role": "user", "text": text, "session_id": session_id},

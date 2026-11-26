@@ -120,6 +120,52 @@ test('hidden tab does not mark reply read even with panel open', () => {
   assert.equal(w.state.operatorReadCount, 1);
 });
 
+test('chat booking distinguishes a live reply from a return to an unread reply', () => {
+  storage.clear();
+  const w = widget();
+  w.state.chatBooking = true;
+  w.state.open = true;
+  const events = [];
+  w.trackEvent = kind => events.push(kind);
+  w.recordOperatorMessage();
+  assert.deepEqual(events, ['chat-booking-opened']);
+  document.hidden = true;
+  try {
+    w.recordOperatorMessage();
+    assert.deepEqual(events, ['chat-booking-opened']);
+  } finally {
+    document.hidden = false;
+  }
+  w.updateOperatorNotice();
+  w.updateOperatorNotice();
+  assert.deepEqual(events, ['chat-booking-opened', 'chat-booking-returned']);
+});
+
+test('restored chat booking counts a return only when the reply was unread', () => {
+  storage.clear();
+  const first = widget();
+  first.state.chatBooking = true;
+  first.recordOperatorMessage();
+  const restored = widget();
+  restored.state.chatBooking = true;
+  const events = [];
+  restored.trackEvent = kind => events.push(kind);
+  restored.loadOperatorReadState();
+  restored.renderHistory([{ role: 'operator' }]);
+  assert.deepEqual(events, []);
+  restored.toggle();
+  restored.toggle();
+  restored.toggle();
+  assert.deepEqual(events, ['chat-booking-opened', 'chat-booking-returned', 'chat-opened']);
+  const refreshed = widget();
+  refreshed.state.chatBooking = true;
+  refreshed.trackEvent = kind => events.push(kind);
+  refreshed.loadOperatorReadState();
+  refreshed.renderHistory([{ role: 'operator' }]);
+  refreshed.toggle();
+  assert.deepEqual(events, ['chat-booking-opened', 'chat-booking-returned', 'chat-opened', 'chat-opened']);
+});
+
 test('read markers are isolated by clinic and session; reset hides notice', () => {
   storage.clear();
   const w = widget();

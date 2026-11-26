@@ -10,11 +10,12 @@ from datetime import datetime, timedelta
 from typing import NamedTuple, Optional
 from pathlib import Path
 
-from .models import ContextFrame, Message, MessageRole, OperatorSessionSummary, Session, SessionStatus
+from .models import ChatBookingStatus, ContextFrame, Message, MessageRole, OperatorSessionSummary, Session, SessionStatus
 from .utils.jsonl import append_jsonl
 
 
 logger = logging.getLogger(__name__)
+CHAT_BOOKING_RETENTION = timedelta(days=7)
 
 
 class SnapshotResult(NamedTuple):
@@ -57,8 +58,9 @@ def archive_session(archive_file: Path, session: Session) -> None:
 class SessionStore:
     """простое in-memory хранилище сессий для mvp."""
 
-    def __init__(self) -> None:
+    def __init__(self, snapshot_file: Path | None = None) -> None:
         self._sessions: dict[str, Session] = {}
+        self.snapshot_file = snapshot_file
         self._lock = asyncio.Lock()
         # Отдельный лок на сессию — per-operation локов (self._lock) недостаточно: они защищают
         # только одну мутацию за раз, а handle_message делает несколько последовательных чтений/
@@ -100,8 +102,27 @@ class SessionStore:
         async with self._lock:
             return list(self._sessions.values())
 
+    async def set_chat_booking(self, session_id: str, status: ChatBookingStatus) -> None:
+        async with self._lock:
+            session = self._sessions[session_id]
+            session.chat_booking = status
+            if status == "queued":
+                session.status = SessionStatus.WAITING_OPERATOR
+                session.operator_requested = True
+                session.pending_action = None
+                session.updated_at = datetime.utcnow()
+
+    async def checkpoint_chat_booking(self, session: Session) -> None:
+        if session.chat_booking is None or self.snapshot_file is None:
+            return
+        async with self._lock:
+            payload = [item.model_dump(mode="json") for item in self._sessions.values()]
+            self._write_snapshot(self.snapshot_file, payload)
+
     async def evict_stale(self, ttl_seconds: int, operator_ttl_seconds: Optional[int] = None) -> list[Session]:
-        cutoff = datetime.utcnow() - timedelta(seconds=ttl_seconds)
+        now = datetime.utcnow()
+        cutoff = now - timedelta(seconds=ttl_seconds)
+        booking_cutoff = now - CHAT_BOOKING_RETENTION
         operator_cutoff = (
             datetime.utcnow() - timedelta(seconds=operator_ttl_seconds)
             if operator_ttl_seconds is not None
@@ -113,19 +134,18 @@ class SessionStore:
         # Но полностью бессмертными их оставлять нельзя: если оператор потерял тикет насовсем,
         # сессия висела бы в памяти вечно — отдельный, гораздо более длинный TTL (operator_ttl_seconds)
         # служит только страховкой от заброшенных диалогов, не обычной уборкой.
+        def stale(session: Session) -> bool:
+            if session.chat_booking:
+                return session.updated_at < booking_cutoff
+            if session.status in operator_statuses:
+                return operator_cutoff is not None and session.updated_at < operator_cutoff
+            return session.updated_at < cutoff
+
         async with self._lock:
             stale_session_ids = [
                 session_id
                 for session_id, session in self._sessions.items()
-                if (
-                    session.status not in operator_statuses
-                    and session.updated_at < cutoff
-                )
-                or (
-                    session.status in operator_statuses
-                    and operator_cutoff is not None
-                    and session.updated_at < operator_cutoff
-                )
+                if stale(session)
             ]
             # Возвращаем сами сессии (не только счётчик) — код-ревью 2026-08-27: вызывающая
             # сторона (эвикшн-луп в main.py) должна успеть записать operator_closed для тех,
@@ -153,8 +173,11 @@ class SessionStore:
             operator_cutoff = datetime.utcnow() - timedelta(seconds=operator_ttl_seconds)
 
         operator_statuses = {SessionStatus.WAITING_OPERATOR, SessionStatus.HUMAN_ACTIVE}
+        booking_cutoff = datetime.utcnow() - CHAT_BOOKING_RETENTION
 
         def _keep(session: Session) -> bool:
+            if session.chat_booking is not None:
+                return session.updated_at >= booking_cutoff
             if session.status == SessionStatus.CLOSED:
                 return False
             # Снапшот пишется и на плановом рестарте/деплое — здесь применяем ТОТ ЖЕ более
@@ -186,11 +209,15 @@ class SessionStore:
                 self._session_locks.pop(session.session_id, None)
             payload = [session.model_dump(mode="json") for session in kept]
 
+            self._write_snapshot(path, payload)
+        return SnapshotResult(kept_count=len(payload), dropped=dropped)
+
+    @staticmethod
+    def _write_snapshot(path: Path, payload: list[dict]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_suffix(path.suffix + ".tmp")
         temp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         temp_path.replace(path)
-        return SnapshotResult(kept_count=len(payload), dropped=dropped)
 
     async def restore_from(self, path: Path) -> int:
         if not path.exists():
@@ -199,11 +226,13 @@ class SessionStore:
             payload = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(payload, list):
                 raise ValueError("session snapshot root must be list")
+            booking_cutoff = datetime.utcnow() - CHAT_BOOKING_RETENTION
             restored = {
                 session.session_id: session
                 for item in payload
                 if isinstance(item, dict)
                 for session in [Session.model_validate(item)]
+                if not session.chat_booking or session.updated_at >= booking_cutoff
             }
         except Exception as error:
             logger.warning("session snapshot restore failed path=%s error=%s", path, type(error).__name__)

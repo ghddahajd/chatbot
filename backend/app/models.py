@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, model_validator
@@ -84,6 +84,9 @@ class ContextFrame(BaseModel):
     expires_at_turn: Optional[int] = None
 
 
+ChatBookingStatus = Literal["queued", "sent"]
+
+
 class Session(BaseModel):
     session_id: str = Field(default_factory=lambda: str(uuid4()))
     company_id: str
@@ -104,6 +107,7 @@ class Session(BaseModel):
     # номер из последней заявки в этом чате — на «отмените запись» не спрашиваем его заново
     lead_phone: Optional[str] = None
     operator_requested: bool = False
+    chat_booking: ChatBookingStatus | None = None
     pending_action: Optional[str] = None
     last_service_id: Optional[str] = None
     # сколько сообщений было, когда бот показал все услуги или все цены: услугу из переписки до этой
@@ -262,6 +266,7 @@ class ChatMessageRequest(BaseModel):
     page: str = Field(default="", max_length=2000)
     # карточка «Быстрая запись» шлёт выбранный день вместе с номером, одним сообщением
     booking_day: str = Field(default="", max_length=40)
+    book_in_chat: bool = False
 
 
 class QuickFaqItem(BaseModel):
@@ -295,6 +300,7 @@ class ChatMessageResponse(BaseModel):
     quick_actions: list[QuickAction] = Field(default_factory=list)
     # бот ждёт номер для новой записи — виджет показывает карточку: {"days", "open_now", "contacts"}
     booking_form: Optional[dict[str, Any]] = None
+    chat_booking: ChatBookingStatus | None = None
 
 
 class WidgetBootstrapResponse(BaseModel):
@@ -319,6 +325,7 @@ class SessionPublicResponse(BaseModel):
     messages: list[Message]
     lead_requested: bool = False
     operator_requested: bool = False
+    chat_booking: ChatBookingStatus | None = None
     updated_at: datetime
 
 

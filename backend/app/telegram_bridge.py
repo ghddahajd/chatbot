@@ -28,10 +28,11 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from .booking_analytics import track_step
 from .delivery import _escape_markdown, _iso, _utcnow
 from .logging_setup import log_event
 from .models import MessageRole, SessionStatus
-from .sessions import SessionStore
+from .sessions import CHAT_BOOKING_RETENTION, SessionStore
 from .telegram_routing import LEGACY, TelegramRouting, TelegramTarget
 from .utils.jsonl import append_jsonl, read_jsonl
 from .ws_manager import OPERATOR_JOINED_TEXT
@@ -305,13 +306,29 @@ class TelegramBridgeService:
             await self._close_session_from_topic(
                 session.session_id,
                 topic_id,
-                closing_text="⏱ Диалог автоматически закрыт по неактивности (48 часов).",
+                closing_text=("⏱ Запрос на запись закрыт по неактивности."
+                              if session.chat_booking else "⏱ Диалог автоматически закрыт по неактивности (48 часов)."),
                 group_id=self._topic_group(session),
             )
 
     @property
     def enabled(self) -> bool:
         return bool(self.bot_token and self.routing.configured)
+
+    def can_queue_chat_booking(self, company_id: str) -> bool:
+        return bool(self.enabled and self.pending_file and self.session_store.snapshot_file
+                    and self.routing.target_for(company_id))
+
+    async def queue_chat_booking(self, session, summary: str, *, after_hours: bool) -> None:
+        target = self.routing.target_for(session.company_id)
+        if not self.can_queue_chat_booking(session.company_id) or target is None:
+            raise RuntimeError("chat booking delivery is unavailable")
+        await self._enqueue_pending(
+            kind="chat_booking", session_id=session.session_id, text=summary,
+            reason="Запись в чате · вне рабочих часов" if after_hours else "Запись в чате",
+            client_label=client_label_for_session(session), group_id=target.group_id,
+        )
+        await self.resend_pending_cards(booking_session_id=session.session_id)
 
     def _new_card_target(self, session: Any, *, kind: str) -> TelegramTarget | None:
         """куда слать НОВУЮ карточку/тему клиента. None — никуда: клиент не из карты групп или карта с
@@ -594,6 +611,13 @@ class TelegramBridgeService:
             return
         entry = {"id": uuid.uuid4().hex, "kind": kind, "session_id": session_id, "created_at": _iso(_utcnow()), "text": text, **extra}
         async with self._pending_lock:
+            if kind == "chat_booking":
+                session = await self.session_store.get(session_id)
+                if session is None or session.chat_booking != "queued" or any(
+                    item.get("kind") == kind and item.get("session_id") == session_id
+                    for item in read_jsonl(self.pending_file)
+                ):
+                    return
             append_jsonl(self.pending_file, entry)
 
     def pending_count(self) -> int:
@@ -625,7 +649,7 @@ class TelegramBridgeService:
         legacy = self.routing.legacy_target
         return (legacy.group_id, legacy.clients_topic_id) if legacy else ("", "")
 
-    async def resend_pending_cards(self) -> int:
+    async def resend_pending_cards(self, *, booking_session_id: str | None = None) -> int:
         """одна попытка дослать очередь; первый же сбой — ждём следующего круга, не долбим лежащий Telegram."""
 
         if self.pending_file is None or not self.enabled:
@@ -639,12 +663,41 @@ class TelegramBridgeService:
             now = datetime.now(timezone.utc)
             blocked = False
             for entry in entries:
+                is_booking = entry.get("kind") == "chat_booking"
+                if booking_session_id is not None and (
+                    not is_booking or entry.get("session_id") != booking_session_id
+                ):
+                    remaining.append(entry)
+                    continue
                 sent_at = _parse_iso(str(entry.get("created_at") or ""))
-                if sent_at is None or now - sent_at > PENDING_MAX_AGE:
+                max_age = CHAT_BOOKING_RETENTION if is_booking else PENDING_MAX_AGE
+                if sent_at is None or now - sent_at > max_age:
                     self._record_failure(kind=f"pending_expired:{entry.get('kind')}", session_id=entry.get("session_id"), data={})
                     continue
                 if blocked:
                     remaining.append(entry)
+                    continue
+                if is_booking:
+                    session = await self.session_store.get(str(entry["session_id"]))
+                    if session is None or session.chat_booking != "queued" or session.status != SessionStatus.WAITING_OPERATOR:
+                        continue
+                    target = self.routing.target_for(session.company_id)
+                    if target is None:
+                        remaining.append(entry)
+                        continue
+                    data = await self._call(
+                        "sendMessage", chat_id=target.group_id, parse_mode="Markdown",
+                        _http_timeout=FAST_SEND_TIMEOUT_SECONDS, _max_retries=0, _retry_rate_limit=False,
+                        **self._operator_card_params(session.session_id, entry["reason"], entry["text"], entry["client_label"]),
+                    )
+                    if data.get("ok"):
+                        await self.session_store.set_chat_booking(session.session_id, "sent")
+                        await self.session_store.checkpoint_chat_booking(session)
+                        await track_step(self.analytics_service, session, "delivered")
+                        sent += 1
+                    else:
+                        blocked = True
+                        remaining.append(entry)
                     continue
                 text = await self._late_card_text(entry)
                 if text is None:
@@ -845,7 +898,11 @@ class TelegramBridgeService:
         session_id = data[len(CLAIM_CALLBACK_PREFIX) :]
         from_user = callback.get("from") or {}
         username = operator_label(from_user)
+        async with self.session_store.lock_for(session_id):
+            await self._claim_session(session_id, chat_id, username, callback_id, callback.get("message") or {})
 
+    async def _claim_session(self, session_id: str, chat_id: str | None, username: str,
+                             callback_id: str, message: dict) -> None:
         session = await self.session_store.get(session_id)
         # «Взять в работу» — только в группе этого клиента: оператор другого клиента не может
         # забрать чужой диалог, даже если к нему как-то попала кнопка
@@ -862,12 +919,13 @@ class TelegramBridgeService:
         # с кнопкой "Взять в работу" ещё висит непросмотренной. Без этой проверки поздний клик
         # молча выдёргивал живой AI-диалог обратно в HUMAN_ACTIVE — бот замолкал посреди
         # разговора, о котором клиент уже забыл попросить оператора.
-        if session.status == SessionStatus.AI_ACTIVE:
+        if session.status == SessionStatus.AI_ACTIVE or (session.chat_booking and session.status == SessionStatus.CLOSED):
             if callback_id:
                 await self._call(
                     "answerCallbackQuery",
                     callback_query_id=callback_id,
-                    text="Клиент уже вернулся к боту, помощь не нужна",
+                    text=("Запрос на запись закрыт" if session.chat_booking else
+                          "Клиент уже вернулся к боту, помощь не нужна"),
                 )
             return
 
@@ -880,10 +938,18 @@ class TelegramBridgeService:
                 )
             return
 
+        if session.chat_booking and session.telegram_topic_id is None:
+            if await self._create_session_topic(session, claimed_by=username, group_id=target.group_id) is None:
+                if callback_id:
+                    await self._call("answerCallbackQuery", callback_query_id=callback_id,
+                                     text="Не удалось открыть переписку. Попробуйте взять запрос ещё раз.")
+                return
         await self.session_store.set_telegram_bridge(session_id, claimed_by=username)
         await self._track_operator_event(
             event_type="operator_claimed", session=session, claimed_by=username
         )
+        if session.chat_booking:
+            await track_step(self.analytics_service, session, "claimed")
         # Живой баг (найден нагрузочным тестом виджета, 2026-08-25): клейм через Telegram-кнопку
         # менял только telegram_claimed_by/telegram_topic_id, но не статус сессии — в отличие
         # от веб-панели /operator (routes/operator.py:take_session), которая правильно ставит
@@ -892,13 +958,17 @@ class TelegramBridgeService:
         # вместо реального разговора, хотя оператор уже реально взял диалог в работу.
         if session.status != SessionStatus.CLOSED:
             await self.session_store.set_status(session_id, SessionStatus.HUMAN_ACTIVE)
-            await self.ws_manager.send_to_client(session_id, {"type": "operator_joined", "text": OPERATOR_JOINED_TEXT})
+            joined = {"type": "operator_joined", "text": OPERATOR_JOINED_TEXT}
+            if session.chat_booking:
+                await self.session_store.append_message(session_id, MessageRole.SYSTEM, OPERATOR_JOINED_TEXT)
+                joined["message_index"] = len(session.messages)
+                await self.session_store.checkpoint_chat_booking(session)
+            await self.ws_manager.send_to_client(session_id, joined)
 
         topic_id = session.telegram_topic_id
         if topic_id is None:
             topic_id = await self._create_session_topic(session, claimed_by=username, group_id=target.group_id)
 
-        message = callback.get("message") or {}
         if message.get("message_id"):
             keyboard = [[{"text": f"Взято: {username}", "callback_data": "claimed_noop"}]]
             if topic_id is not None:
@@ -935,13 +1005,22 @@ class TelegramBridgeService:
             await self._close_session_from_topic(session.session_id, int(thread_id), group_id=chat_id)
             return
 
+        first_booking_reply = session.chat_booking and not any(
+            message.role == MessageRole.OPERATOR for message in session.messages
+        )
         await self.session_store.append_message(session.session_id, MessageRole.OPERATOR, text)
+        message_index = len(session.messages)
+        await self.session_store.checkpoint_chat_booking(session)
         payload = {
             "type": "message",
             "role": "operator",
             "text": text,
             "session_id": session.session_id,
         }
+        if session.chat_booking:
+            payload["message_index"] = message_index
+        if first_booking_reply:
+            await track_step(self.analytics_service, session, "answered")
         await self.ws_manager.send_to_client(session.session_id, payload)
 
     async def _close_session_from_topic(
@@ -965,6 +1044,8 @@ class TelegramBridgeService:
             )
         group_id = group_id or (self._topic_group(session) if session is not None else None) or self.routing.legacy_group_id
         await self.ws_manager.disconnect_operator(session_id, close_session=True)
+        if session is not None:
+            await self.session_store.checkpoint_chat_booking(session)
         # Сообщение — до закрытия темы: Telegram не даёт постить в уже закрытую тему.
         await self._call(
             "sendMessage",

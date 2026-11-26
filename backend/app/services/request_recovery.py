@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 def fingerprint(payload):
     body = payload.model_dump(mode="json", exclude={"request_id", "retry"})
+    if not body["book_in_chat"]:
+        body.pop("book_in_chat")
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True,
                                     separators=(",", ":")).encode()).hexdigest()
 
@@ -57,8 +59,9 @@ async def request_status(request, payload):
 
 async def recoverable_message(request, payload, service):
     async def run():
+        kwargs = {"book_in_chat": True} if payload.book_in_chat else {}
         return await service.handle_message(company_id=payload.company_id, session_id=payload.session_id,
-            message=payload.message, page=payload.page, booking_day=payload.booking_day)
+            message=payload.message, page=payload.page, booking_day=payload.booking_day, **kwargs)
 
     if payload.request_id is None:
         if payload.retry:

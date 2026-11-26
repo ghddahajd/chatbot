@@ -989,6 +989,18 @@
       }
       .bc-title { font-size: 15px; font-weight: 800; color: var(--text); letter-spacing: -.01em; }
       .bc-sub { margin-top: -7px; font-size: 13px; line-height: 1.4; color: var(--text-secondary); }
+      .bc-divider {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--text-secondary);
+        font-size: 12px;
+      }
+      .bc-divider::before, .bc-divider::after {
+        content: "";
+        flex: 1;
+        border-top: 1px solid var(--border);
+      }
       /* день — после номера и по желанию: выбор дня первым шагом отпугивал */
       .bc-when { display: flex; flex-direction: column; gap: 6px; }
       .bc-when-label { font-size: 12.5px; color: var(--text-secondary); }
@@ -1036,6 +1048,13 @@
         transition: background .2s, color .2s, box-shadow .2s;
       }
       .bc-submit:hover { background: var(--accent-dark); }
+      .bc-chat { color: var(--accent-fg, var(--bg)); }
+      .bc-with-chat .bc-phone-row .bc-submit:not(.ready) {
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--accent-border);
+      }
+      .bc-with-chat .bc-phone-row .bc-submit:not(.ready):hover { background: var(--accent-soft); }
       /* номер набран целиком — осталось нажать. Без увеличения кнопки: текст при нём прыгает */
       .bc-submit.ready {
         background: var(--accent-soft);
@@ -1744,7 +1763,17 @@
       } catch (_) {}
     }
 
-    markOperatorMessagesRead() {
+    markOperatorMessagesRead(incoming = false) {
+      if (this.state.chatBooking && this.state.operatorMessageCount > this.state.operatorReadCount) {
+        if (!this.state.chatBookingOpenedTracked) {
+          this.state.chatBookingOpenedTracked = true;
+          this.trackEvent("chat-booking-opened");
+        }
+        if (!incoming && !this.state.chatBookingReturnedTracked) {
+          this.state.chatBookingReturnedTracked = true;
+          this.trackEvent("chat-booking-returned");
+        }
+      }
       this.state.operatorReadCount = this.state.operatorMessageCount;
       this.state.operatorNoticeDismissed = false;
       this.saveOperatorReadState();
@@ -1752,10 +1781,10 @@
       this.el.unread.classList.remove("visible");
     }
 
-    updateOperatorNotice() {
+    updateOperatorNotice(incoming = false) {
       const unread = this.state.operatorMessageCount > this.state.operatorReadCount;
       if (this.state.open && !document.hidden) {
-        this.markOperatorMessagesRead();
+        this.markOperatorMessagesRead(incoming);
         return;
       }
       if (unread) {
@@ -1768,7 +1797,7 @@
 
     recordOperatorMessage() {
       this.state.operatorMessageCount += 1;
-      this.updateOperatorNotice();
+      this.updateOperatorNotice(true);
     }
 
     snoozeTeaser() {
@@ -2219,6 +2248,7 @@
       const root = this.shadow.host;
       root.style.setProperty("--accent", c.primary_color);
       root.style.setProperty("--accent-dark", this.darken(c.primary_color));
+      root.style.setProperty("--accent-fg", this.readableOn(c.primary_color));
       const launcherBg = HEX_COLOR.test(c.button_color) ? c.button_color : c.primary_color;
       root.style.setProperty("--launcher-bg", launcherBg);
       root.style.setProperty("--launcher-fg", this.readableOn(launcherBg));
@@ -2274,9 +2304,11 @@
         if (!res.ok) { this.clearLocalSession(); this.setStatus(STATUS.AI_ACTIVE); this.pushGreeting(); return; }
         const data = await res.json();
         if (data.company_id !== this.state.companyId) { this.clearLocalSession(); this.setStatus(STATUS.AI_ACTIVE); this.pushGreeting(); return; }
-        this.loadOperatorReadState((data.messages || []).filter(m => m.role === "operator").length);
+        this.state.chatBooking = Boolean(data.chat_booking);
+        this.loadOperatorReadState(this.state.chatBooking ? 0 : (data.messages || []).filter(m => m.role === "operator").length);
         this.renderHistory(data.messages || []);
         this.state.leadLeft = Boolean(data.lead_requested);
+        this.state.chatBookingHistoryCount = (data.messages || []).length;
         this.setStatus(data.status);
         // и пока ждём администратора: иначе после перезагрузки его «Взять» и ответ не дойдут до следующей
         if ([STATUS.WAITING_OPERATOR, STATUS.HUMAN_ACTIVE].includes(data.status)) this.connectWS();
@@ -2438,12 +2470,15 @@
     // запись карточкой: день по желанию и номер уходят одним сообщением, без лишнего шага переписки
     addBookingCard(form, actions) {
       const callback = form.purpose === "callback";
+      const bookInChat = !callback && form.chat_booking;
       const days = Array.isArray(form.days) ? form.days : [];
       const card = document.createElement("div");
       card.className = "booking-card";
+      card.classList.toggle("bc-with-chat", Boolean(bookInChat));
       card.innerHTML = `
-        <div class="bc-title">${callback ? "Оставьте номер для звонка" : "Запишу за 30 секунд"}</div>
+        <div class="bc-title">${callback ? "Оставьте номер для звонка" : bookInChat ? "Запись на приём" : "Запишу за 30 секунд"}</div>
         <div class="bc-sub"></div>
+        ${bookInChat ? '<div class="bc-divider">Или заказать звонок</div>' : ""}
         <div class="bc-phone-row">
           <label class="bc-phone-wrap"><span class="bc-prefix">+7</span><input class="bc-phone" type="tel" inputmode="tel" autocomplete="tel" enterkeyhint="send" placeholder="(___) ___-__-__" aria-label="Номер телефона" /></label>
           <button class="bc-submit" type="button">Перезвоните мне</button>
@@ -2454,9 +2489,11 @@
           <div class="bc-when-label">Когда удобнее — необязательно</div>
           <div class="bc-days"></div>
         </div>
-        <div class="bc-note">${callback ? "Это заявка на обратный звонок, не запись на приём" : "Вы ещё не записаны — номер нужен только для записи"}</div>`;
+        <div class="bc-note">${callback ? "Это заявка на обратный звонок, не запись на приём" : bookInChat ? "Администратор подтвердит запись после согласования времени" : "Вы ещё не записаны — номер нужен только для записи"}</div>`;
       card.querySelector(".bc-sub").textContent = callback
         ? "Администратор перезвонит в рабочее время"
+        : bookInChat
+        ? "В чате можно записаться без номера телефона"
         : form.open_now === false
         ? "Сейчас мы закрыты — перезвоним в рабочее время"
         : "Перезвоним и подберём удобное время";
@@ -2523,13 +2560,29 @@
         if (this._request) lastSubmission = { key, op: this._request };
       };
       submit.addEventListener("click", send);
+      if (bookInChat) {
+        const chat = document.createElement("button");
+        chat.type = "button";
+        chat.className = "bc-submit bc-chat";
+        chat.textContent = "Подобрать время в чате";
+        chat.addEventListener("click", () => {
+          if (this.state.status === STATUS.AI_ACTIVE) {
+            if (!this.state.sending) step("chat-booking-clicked");
+            this.sendText(chat.textContent, { bookingDay: day, bookInChat: true });
+          }
+        });
+        card.querySelector(".bc-divider").before(chat);
+      }
       phone.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); send(); } });
       this.el.messages.appendChild(card);
       step("booking-card-shown");
+      if (bookInChat) step("chat-booking-shown");
       // дни уже в карточке; ниже — «Позвонить в клинику» и «Написать в Telegram», без выделения
-      const below = (actions || []).filter(a => !days.includes(typeof a === "string" ? a : a?.label));
+      const contacts = Array.isArray(form.contacts) ? form.contacts : [];
+      const contactLabels = bookInChat ? contacts.map(action => action.label) : [];
+      const below = (actions || []).filter(a => ![...days, ...contactLabels].includes(typeof a === "string" ? a : a?.label));
       const labels = new Set(below.map(a => (typeof a === "string" ? a : a?.label)));
-      for (const contact of Array.isArray(form.contacts) ? form.contacts : []) if (!labels.has(contact.label)) below.push(contact);
+      if (!bookInChat) for (const contact of contacts) if (!labels.has(contact.label)) below.push(contact);
       this.addQuickActions(below, { plain: true });
       this.updateBookBar();
       this.scrollBottom();
@@ -2595,7 +2648,7 @@
       };
       const placeholders = {
         AI_ACTIVE: cfg.input_placeholder,
-        WAITING_OPERATOR: "Добавьте детали…",
+        WAITING_OPERATOR: this.state.chatBooking ? "Напишите, когда вам удобно прийти…" : "Добавьте детали…",
         HUMAN_ACTIVE: "Напишите…",
         CLOSED: "",
         UNAVAILABLE: "",
@@ -2624,7 +2677,7 @@
       this.sendText(text);
     }
 
-    async sendText(text, { bookingDay = "", display = "", onSuccess } = {}) {
+    async sendText(text, { bookingDay = "", bookInChat = false, display = "", onSuccess } = {}) {
       if (!text || this.state.sending || !this.state.companyId) return;
       if ([STATUS.CLOSED, STATUS.UNAVAILABLE].includes(this.state.status)) return;
 
@@ -2654,7 +2707,8 @@
       }
       const op = this._request = {
         body: Object.freeze({ session_id: this.state.sessionId || null, company_id: this.state.companyId,
-          message: text, page: window.location.pathname, booking_day: bookingDay, request_id: requestId }),
+          message: text, page: window.location.pathname, booking_day: bookingDay,
+          ...(bookInChat ? { book_in_chat: true } : {}), request_id: requestId }),
         status: this.state.status, onSuccess, applied: false, resent: false, processing: false,
       };
       this.state.sending = true;
@@ -2858,6 +2912,7 @@
         try { window.localStorage.setItem(this.storageKey(), data.session_id); } catch (_) {}
       }
       if (data.lead_created) this.state.leadLeft = true;
+      if (data.chat_booking) this.state.chatBooking = true;
       const before = this.state.status;
       this.setStatus(data.status);
       if (data.answer) {
@@ -2903,6 +2958,10 @@
 
     clearLocalSession() {
       this.cancelRequest();
+      this.state.chatBooking = false;
+      this.state.chatBookingOpenedTracked = false;
+      this.state.chatBookingReturnedTracked = false;
+      this.state.chatBookingHistoryCount = 0;
       this.cancelIdleReminder(true);
       this.state.idleReminderEligible = false;
       this.state.idleReminderShown = false;
@@ -2948,6 +3007,10 @@
       this.state.ws.addEventListener("message", (e) => {
         try {
           const d = JSON.parse(e.data);
+          if (d.message_index) {
+            if (d.message_index <= (this.state.chatBookingHistoryCount || 0)) return;
+            this.state.chatBookingHistoryCount = d.message_index;
+          }
           if (d.type === "operator_joined") { this.setStatus(STATUS.HUMAN_ACTIVE); this.addMsg("system", d.text); }
           else if (d.type === "operator_left") { this.setStatus(STATUS.CLOSED); this.addMsg("system", d.text); }
           else if (d.type === "message" && d.role === "operator") {
@@ -2987,9 +3050,12 @@
       if (appeared) this.scrollBottom();
       const joined = this.state.status === STATUS.HUMAN_ACTIVE;
       this.el.presenceDot.className = "dot " + (joined ? "human" : "waiting");
-      this.el.presenceTitle.textContent = joined ? "Администратор отвечает" : "Зовём администратора";
-      this.el.presencePhone.hidden = this.state.leadLeft;
-      this.el.presenceSub.textContent = "Ответ придёт сюда, даже если закроете чат";
+      this.el.presenceTitle.textContent = this.state.chatBooking
+        ? (joined ? "Администратор в чате" : "Ожидаем ответа")
+        : (joined ? "Администратор отвечает" : "Зовём администратора");
+      this.el.presencePhone.hidden = this.state.leadLeft || this.state.chatBooking;
+      this.el.presenceSub.textContent = this.state.chatBooking
+        ? "Загляните сюда за ответом" : "Ответ придёт сюда, даже если закроете чат";
     }
 
     scrollBottom() {

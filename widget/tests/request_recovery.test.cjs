@@ -26,6 +26,7 @@ function node() {
     },
     focus() {}, setAttribute() {},
     appendChild(child) { this.children.push(child); child.parent = this; return child; },
+    before(child) { this.parent.children.splice(this.parent.children.indexOf(this), 0, child); child.parent = this.parent; },
     remove() { if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this); },
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
     querySelectorAll(selector) {
@@ -287,6 +288,28 @@ test('WAITING allows cached handoff but forbids resend after AI transitioned; HU
   ws.w.state.ws = { send: text => { sent = text; } };
   await ws.w.sendText('operator text');
   assert.equal(sent, 'operator text'); assert.equal(ws.calls.length, 0);
+});
+
+test('chat booking sends once without a phone and preserves the selected day', async () => {
+  const h = setup(() => ok({
+    ...response, status: 'WAITING_OPERATOR', lead_created: false, chat_booking: 'sent',
+    answer: 'Запрос передан администратору.',
+  }));
+  h.w.addBookingCard({ purpose: 'booking', chat_booking: true, days: ['Завтра'] }, []);
+  const card = h.w.el.messages.querySelector('.booking-card');
+  assert.ok(card.querySelector('.bc-submit'));
+  card.querySelector('.bc-day').click();
+  const button = card.querySelector('.bc-chat');
+  assert.equal(button.textContent, 'Подобрать время в чате');
+  button.click();
+  button.click();
+  await h.flush();
+  assert.equal(messageCalls(h).length, 1);
+  assert.equal(h.calls[0].body.book_in_chat, true);
+  assert.equal(h.calls[0].body.booking_day, 'Завтра');
+  assert.equal(h.w.state.chatBooking, true);
+  assert.equal(h.w.state.status, 'WAITING_OPERATOR');
+  assert.match(h.w.el.inp.placeholder, /когда вам удобно прийти/);
 });
 
 test('booking card preserves phone/day on failure and counts late manual success once', async () => {

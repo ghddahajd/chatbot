@@ -1157,6 +1157,18 @@ def render_analytics_panel(
       const cardLine = card.shown
         ? `<p class="card-hint funnel-teaser">Карточка записи: показали ${fmt(card.shown)} · выбрали день ${fmt(card.day)} · начали вводить номер ${fmt(card.phone)} · отправили ${fmt(card.sent)}</p>`
         : "";
+      const chatBooking = funnel.chat_booking || {};
+      const chatBookingLine = Object.values(chatBooking).some(Boolean)
+        ? `<p class="card-hint funnel-teaser">Запись в чате (по диалогам): показали кнопку ${fmt(chatBooking.shown)} · нажали ${fmt(chatBooking.clicked)} · приняли запрос ${fmt(chatBooking.accepted)}</p>`
+        : "";
+      const chatBookingFollowUp = ["accepted", "delivered", "claimed", "answered", "opened", "returned", "continued"].some(step => chatBooking[step])
+        ? `<p class="card-hint">Доставили в Telegram ${fmt(chatBooking.delivered)} · взяли ${fmt(chatBooking.claimed)} · ответили ${fmt(chatBooking.answered)} · открыли ответ ${fmt(chatBooking.opened)} · вернулись к непрочитанному ${fmt(chatBooking.returned)} · написали после ответа ${fmt(chatBooking.continued)}</p>`
+        : "";
+      const replyMinutes = funnel.chat_booking_reply_minutes || {};
+      const replyTime = (value) => value == null ? "—" : value < 1 ? "&lt; 1 мин" : `${value.toLocaleString("ru-RU")} мин`;
+      const chatBookingTiming = Object.values(replyMinutes).some(value => value != null)
+        ? `<p class="card-hint">Медиана до первого ответа: заявки в рабочее время ${replyTime(replyMinutes.working_hours)} · вне рабочего времени ${replyTime(replyMinutes.after_hours)}</p>`
+        : "";
       const reminder = funnel.idle_reminder || {};
       const reminderLine = reminder.shown
         ? `<p class="card-hint funnel-teaser">Напоминание в чате: показали ${fmt(reminder.shown)} · «Перезвоните мне» ${fmt(reminder.callback)} · «Позже» ${fmt(reminder.later)}</p>`
@@ -1170,6 +1182,9 @@ def render_analytics_panel(
           ${tier(stages.slice(2))}
           ${teaserLine}
           ${cardLine}
+          ${chatBookingLine}
+          ${chatBookingFollowUp}
+          ${chatBookingTiming}
           ${reminderLine}
         </div>
       `;

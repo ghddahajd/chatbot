@@ -16,6 +16,7 @@ from typing import Any, Generator, Optional
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .booking_analytics import CHAT_BOOKING_STEPS, RESPONSE_TIME_EVENTS, hours_bucket, response_minutes
 from .hours import _resolve_timezone
 from .logging_setup import redact_phones
 from .models import MessageRole, PolicyAction, PolicyReason, PolicyResult, Session
@@ -1265,7 +1266,10 @@ class AnalyticsService:
         effective_days = (range_end.date() - range_start.date()).days + 1 if range_end is not None else days
         return {
             "company_id": company_id, "days": effective_days, "stages": stages,
-            **{key: event_metrics[key] for key in ("contact_clicks", "teaser", "booking_card", "idle_reminder", "pages")},
+            **{key: event_metrics[key] for key in (
+                "contact_clicks", "teaser", "booking_card", "chat_booking", "chat_booking_reply_minutes",
+                "idle_reminder", "pages",
+            )},
         }
 
 
@@ -1304,6 +1308,23 @@ def _file_funnel_metrics(events):
             ("sent", "booking_card_sent"),
         )
     }
+    booking_sessions = {event_type: set() for event_type in CHAT_BOOKING_STEPS.values()}
+    reply_rows = []
+    for event in events:
+        event_type = event.get("event_type")
+        session_id = event.get("session_id")
+        if event_type not in booking_sessions or not session_id:
+            continue
+        booking_sessions[event_type].add((event.get("company_id"), session_id))
+        if event_type in RESPONSE_TIME_EVENTS:
+            bucket = hours_bucket((event.get("metadata") or {}).get("after_hours"))
+            reply_rows.append((
+                event.get("company_id"), session_id, event_type,
+                datetime.fromisoformat(event["timestamp"]), bucket,
+            ))
+    chat_booking = {
+        step: len(booking_sessions[event_type]) for step, event_type in CHAT_BOOKING_STEPS.items()
+    }
 
     idle_reminder = {
         kind: _unique_visitors([event for event in events if event.get("event_type") == event_type])
@@ -1322,6 +1343,8 @@ def _file_funnel_metrics(events):
         "contact_clicks": contact_clicks,
         "teaser": teaser,
         "booking_card": booking_card,
+        "chat_booking": chat_booking,
+        "chat_booking_reply_minutes": response_minutes(reply_rows),
         "idle_reminder": idle_reminder,
         "pages": _widget_pages(
             impression_events, opened_events,

@@ -5,6 +5,7 @@ from datetime import timezone
 import sqlalchemy as sa
 
 from ..analytics import analytics_snapshot_matches
+from ..booking_analytics import CHAT_BOOKING_STEPS, RESPONSE_TIME_EVENTS, response_minutes
 from ..db.analytics_models import analytics_events
 
 
@@ -26,6 +27,9 @@ async def funnel_events(connection, *, company_id, start, end, generation=None):
             sa.func.count().filter(columns.visitor_id.is_(None)).label("without_visitor"),
             sa.func.count(sa.distinct(columns.visitor_id)).label("visitors"),
             sa.func.count(sa.distinct(columns.session_id)).label("sessions"),
+            sa.func.count(sa.distinct(sa.tuple_(columns.company_id, columns.session_id)))
+            .filter(columns.session_id.is_not(None), columns.event_type.in_(tuple(CHAT_BOOKING_STEPS.values())))
+            .label("company_sessions"),
         ).where(*scope).group_by(columns.event_type)
     )
     metrics = {row.event_type: dict(row._mapping) for row in counts}
@@ -42,10 +46,16 @@ async def funnel_events(connection, *, company_id, start, end, generation=None):
         .order_by(loads.desc(), opens.desc(), columns.page.collate("C"))
         .limit(20)
     )
-    return metrics, [dict(row) for row in pages.mappings()]
+    reply_rows = []
+    if all(event_type in metrics for event_type in RESPONSE_TIME_EVENTS):
+        reply_rows = await connection.execute(
+            sa.select(columns.company_id, columns.session_id, columns.event_type, columns.occurred_at, columns.category)
+            .where(*scope, columns.session_id.is_not(None), columns.event_type.in_(RESPONSE_TIME_EVENTS))
+        )
+    return metrics, [dict(row) for row in pages.mappings()], response_minutes(reply_rows)
 
 
-def project_metrics(counts, pages):
+def project_metrics(counts, pages, reply_minutes=None):
     def count(event_type, key):
         return counts.get(event_type, {}).get(key, 0)
 
@@ -65,6 +75,8 @@ def project_metrics(counts, pages):
                    "booking": visitors("teaser_booking_clicked")},
         "booking_card": {key: visitors(f"booking_card_{suffix}") for key, suffix in
                          (("shown", "shown"), ("day", "day_picked"), ("phone", "phone_started"), ("sent", "sent"))},
+        "chat_booking": {step: count(event_type, "company_sessions") for step, event_type in CHAT_BOOKING_STEPS.items()},
+        "chat_booking_reply_minutes": reply_minutes if reply_minutes is not None else response_minutes(()),
         "idle_reminder": {key: visitors(f"idle_reminder_{suffix}") for key, suffix in
                           (("shown", "shown"), ("callback", "callback_clicked"), ("later", "later_clicked"))},
         "pages": pages,
@@ -75,11 +87,11 @@ async def load_funnel_events(engine, *, company_id, start, end, path, version, g
     if not analytics_snapshot_matches(path, version):
         return None
     async with engine.connect() as connection:
-        counts, pages = await funnel_events(
+        counts, pages, reply_minutes = await funnel_events(
             connection, company_id=company_id, start=start.replace(tzinfo=timezone.utc),
             end=end.replace(tzinfo=timezone.utc) if end is not None else None,
             generation=generation,
         )
     if not analytics_snapshot_matches(path, version):
         return None
-    return project_metrics(counts, pages)
+    return project_metrics(counts, pages, reply_minutes)

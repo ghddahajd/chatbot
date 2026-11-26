@@ -7,6 +7,8 @@ from itertools import batched
 import json
 from uuid import UUID
 
+from ..booking_analytics import CHAT_BOOKING_STEPS, hours_bucket
+
 
 def snapshot_rows(handle, *, company=None, skipped_companies: set[str | None] | None = None):
     occurrences = Counter()
@@ -48,6 +50,8 @@ def snapshot_rows(handle, *, company=None, skipped_companies: set[str | None] | 
                 question = str(row.get("message") or "").strip() or None
             category_field = {"message_answered": "policy_reason", "objection_raised": "objection_topic"}.get(event_type)
             category = str(metadata.get(category_field) or "unknown") if category_field else None
+            if event_type == CHAT_BOOKING_STEPS["accepted"]:
+                category = hours_bucket(metadata.get("after_hours"))
             claimed_by = str(metadata.get("claimed_by") or "unknown") if event_type == "operator_claimed" else None
             unanswered = None
             if event_type == "unknown_question":

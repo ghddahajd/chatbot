@@ -65,6 +65,7 @@ from ..routes.chat_utils import (
     should_use_consultation_llm,
 )
 from ..validator import validate_article_guidance_response
+from ..booking_analytics import track_continuation
 from . import quick_booking
 from .quick_booking import PREFERRED_TIME_KEY
 from .session_summarizer import summarize_session
@@ -1288,6 +1289,7 @@ class ChatService:
         message: str,
         page: str = "",
         booking_day: str = "",
+        book_in_chat: bool = False,
     ) -> ChatMessageResponse | JSONResponse:
         """Тонкая обёртка: резолвит/создаёт session_id и сериализует всю обработку одного
         сообщения per-session локом (см. SessionStore.lock_for) — сам pipeline не тронут,
@@ -1304,6 +1306,7 @@ class ChatService:
                 company_id=company_id,
                 session_id=session.session_id,
                 message=message,
+                book_in_chat=book_in_chat,
             )
         await quick_booking.attach_form(self.request, company_id, session.session_id, response)
         await self._track_answer_safe(
@@ -1363,6 +1366,7 @@ class ChatService:
         company_id: str,
         session_id: str | None,
         message: str,
+        book_in_chat: bool = False,
     ) -> ChatMessageResponse | JSONResponse:
         request = self.request
         session_store = request.app.state.session_store
@@ -1377,6 +1381,8 @@ class ChatService:
         analytics_service = request.app.state.analytics_service
 
         session = await session_store.get_or_create(session_id, company_id)
+        if book_in_chat:
+            return await quick_booking.send_chat_booking(request, session, knowledge_base, self._booking_day)
         raw_message = message or ""
         stripped_message = raw_message.strip()
 
@@ -1416,6 +1422,7 @@ class ChatService:
 
         message = stripped_message[:MAX_MESSAGE_LENGTH]
         session = await session_store.append_message(session.session_id, MessageRole.USER, message) or session
+        await track_continuation(analytics_service, session, message)
         await self._forward_to_telegram_topic(session, message)
 
         pending_contact_response = await self._handle_pending_contact(
@@ -1452,7 +1459,7 @@ class ChatService:
             # operator_wait_timeout_offer ниже — проверяем ПЕРВЫМ, до полного pipeline, точно
             # так же, как partial-phone проверка выше. Точное совпадение безопасно — value
             # кнопки контролируем сами (см. quick_actions ниже).
-            if normalize_text(message) == normalize_text("Да, продолжить с ботом"):
+            if not session.chat_booking and normalize_text(message) == normalize_text("Да, продолжить с ботом"):
                 await session_store.set_status(session.session_id, SessionStatus.AI_ACTIVE)
                 answer = self._phrase(
                     "operator_return_confirmed", "Хорошо, продолжаем здесь. Что вас интересует?"
@@ -1547,6 +1554,7 @@ class ChatService:
                 )
             elif (
                 not session.telegram_claimed_by
+                and not session.chat_booking
                 and not session.operator_return_offered
                 and (self._minutes_since_handoff(session) or 0)
                 >= operator_wait_offer_minutes(knowledge_base.config_payload)
@@ -1564,12 +1572,15 @@ class ChatService:
                     {"label": "Да, давай с ботом", "type": "message", "value": "Да, продолжить с ботом"},
                     {"label": "Подождать ещё", "type": "message", "value": "Подожду ещё"},
                 ]
+            elif session.chat_booking:
+                waiting_answer = "Детали добавлены. Администратор ответит в этом чате в рабочее время."
             else:
                 waiting_answer = self._phrase(
                     "waiting_operator_ack",
                     "Ваше сообщение получено. Администратор уже подключается к диалогу и скоро ответит.",
                 )
             await session_store.append_message(session.session_id, MessageRole.ASSISTANT, waiting_answer)
+            await session_store.checkpoint_chat_booking(session)
             return ChatMessageResponse(
                 session_id=session.session_id,
                 status=session.status,
@@ -1586,6 +1597,7 @@ class ChatService:
             # maybe_capture_human_active_lead — тот же метод зовёт и routes/ws.py, это и есть
             # основной путь живой переписки в виджете).
             await self.maybe_capture_human_active_lead(session, message)
+            await session_store.checkpoint_chat_booking(session)
             return ChatMessageResponse(
                 session_id=session.session_id,
                 status=session.status,

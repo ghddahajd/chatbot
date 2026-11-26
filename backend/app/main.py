@@ -178,8 +178,8 @@ async def _lifespan(app: FastAPI):
                 rag_status["error"],
                 rag_status["path"],
             )
-    app.state.session_store = SessionStore()
     snapshot_file = Path(settings.session_snapshot_file) if settings.session_snapshot_file else None
+    app.state.session_store = SessionStore(snapshot_file)
     if snapshot_file is not None:
         await app.state.session_store.restore_from(snapshot_file)
     await initialize_lead_storage(app)
